@@ -141,6 +141,10 @@ render_state_set_color_attachment(struct panvk_cmd_buffer *cmdbuf,
    struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
    VK_FROM_HANDLE(panvk_image_view, iview, att->imageView);
 
+   /* [PANVK-DYN] Keep the caller-supplied view so the diagnostic below can
+    * compare it against the ms2ss-substituted view. Diagnostic only. */
+   struct panvk_image_view *const api_iview = iview;
+
    struct panvk_image_view *iview_ss = NULL;
    const bool ms2ss = render->fb.nr_samples > 1 &&
                       iview->pview.nr_samples == 1;
@@ -168,6 +172,26 @@ render_state_set_color_attachment(struct panvk_cmd_buffer *cmdbuf,
       ms2ss ? iview_ss : NULL;
    render->color_attachments.fmts[index] = fmt;
    render->color_attachments.samples[index] = img->vk.samples;
+
+   /* [PANVK-DYN] Per-attachment dump. Diagnostic only: no state is modified
+    * and nothing depends on the values printed.
+    *
+    * api_iview_samples  : sample count of the view the caller passed in
+    * pview_samples      : sample count of the view actually used for tiling
+    *                      (differs from api_iview_samples only on ms2ss)
+    * img_samples        : VkImageCreateInfo-level sample count of the image
+    * fb_nr_samples_before : framebuffer sample count before this attachment
+    *                      was folded in (MAX2 happens right below)
+    */
+   const uint32_t dyn_nr_samples_before = render->fb.nr_samples;
+   fprintf(stderr,
+           "[PANVK-DYN]   att[%u] api_iview_samples=%u pview_samples=%u "
+           "img_samples=%u fmt=0x%x loadOp=%u storeOp=%u resolveMode=0x%x "
+           "ms2ss=%u fb_nr_samples_before=%u\n",
+           index, api_iview->pview.nr_samples, iview->pview.nr_samples,
+           (unsigned)img->vk.samples, (unsigned)fmt, (unsigned)att->loadOp,
+           (unsigned)att->storeOp, (unsigned)att->resolveMode,
+           (unsigned)ms2ss, dyn_nr_samples_before);
 
 #if PAN_ARCH < 9
    for (uint8_t p = 0; p < ARRAY_SIZE(iview->pview.planes); p++) {

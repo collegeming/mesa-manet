@@ -3895,6 +3895,33 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf,
       uint32_t rasterization_samples =
          cmdbuf->vk.dynamic_graphics_state.ms.rasterization_samples;
 
+      /* [PANVK-DYN] Draw-time cross-check. This fires for every draw issued
+       * under the current rendering scope, so it shows whether the sample
+       * count survived from CmdBeginRendering into the actual submission.
+       * Diagnostic only: reads state, writes nothing.
+       *
+       * Throttled so a real D3D11 frame cannot flood stderr: the first
+       * PANVK_DYN_DRAW_LOG_MAX draws are logged, the rest are counted and
+       * reported once. */
+#define PANVK_DYN_DRAW_LOG_MAX 64
+      {
+         static uint32_t dyn_draw_logged, dyn_draw_skipped;
+
+         if (dyn_draw_logged < PANVK_DYN_DRAW_LOG_MAX) {
+            fprintf(stderr,
+                    "[PANVK-DYN] draw rasterization_samples=0x%x "
+                    "fb.nr_samples=%u bound_attachments=0x%x legacy_rp=%u\n",
+                    (unsigned)rasterization_samples, *nr_samples,
+                    (unsigned)cmdbuf->state.gfx.render.bound_attachments,
+                    (unsigned)(cmdbuf->vk.render_pass != NULL));
+            dyn_draw_logged++;
+         } else if (dyn_draw_skipped++ == 0) {
+            fprintf(stderr,
+                    "[PANVK-DYN] draw further draws suppressed after %u\n",
+                    PANVK_DYN_DRAW_LOG_MAX);
+         }
+      }
+
       /* If there's no attachment, we patch nr_samples to match
        * rasterization_samples, otherwise, we make sure those two numbers match.
        */
@@ -6770,6 +6797,128 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
 #if PAN_ARCH >= 15
    init_perf_counters(cmdbuf, pRenderingInfo);
 #endif
+
+   /* [PANVK-DYN] Dynamic-rendering entry dump. Diagnostic only: the render
+    * state is read, never modified, and no return value depends on it.
+    *
+    * The distinction this log exists for:
+    *   - iview_samples>1 with fb.nr_samples==iview_samples
+    *        -> caller passed a multisampled view
+    *   - iview_samples==1 && fb.nr_samples>1 && ms2ss=1
+    *        -> single-sample view + multisampled render to single sampled
+    *   - iview_samples==1 && fb.nr_samples==1
+    *        -> sample count never reached the framebuffer
+    *
+    * Throttling is sample-count aware: every scope whose sample count is >1
+    * is always logged, only the single-sample scopes are capped, so the
+    * interesting MSAA case can never be the one that gets suppressed. */
+#define PANVK_DYN_BEGIN_LOG_MAX 32
+   {
+      struct panvk_rendering_state *dyn_render = &cmdbuf->state.gfx.render;
+      const VkMultisampledRenderToSingleSampledInfoEXT *dyn_ms2ss_info =
+         vk_find_struct_const(
+            pRenderingInfo,
+            MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_INFO_EXT);
+      const bool dyn_ms2ss_enable =
+         dyn_ms2ss_info != NULL &&
+         dyn_ms2ss_info->multisampledRenderToSingleSampledEnable;
+      static uint32_t dyn_begin_plain_logged, dyn_begin_plain_skipped;
+      const bool dyn_interesting =
+         dyn_render->fb.nr_samples > 1 || dyn_ms2ss_enable;
+      const bool dyn_log_this =
+         dyn_interesting ||
+         dyn_begin_plain_logged < PANVK_DYN_BEGIN_LOG_MAX;
+
+      if (!dyn_log_this) {
+         if (dyn_begin_plain_skipped++ == 0)
+            fprintf(stderr,
+                    "[PANVK-DYN] single-sample scopes suppressed after %u "
+                    "(multisampled scopes are never suppressed)\n",
+                    PANVK_DYN_BEGIN_LOG_MAX);
+      } else {
+         if (!dyn_interesting)
+            dyn_begin_plain_logged++;
+
+         fprintf(stderr,
+                 "[PANVK-DYN] BeginRendering colorAttachmentCount=%u "
+                 "layerCount=%u viewMask=0x%x flags=0x%x area=%ux%u+%d+%d "
+                 "ms2ss_enable=%u ms2ss_samples=%u\n",
+                 pRenderingInfo->colorAttachmentCount,
+                 pRenderingInfo->layerCount, pRenderingInfo->viewMask,
+                 (unsigned)pRenderingInfo->flags,
+                 pRenderingInfo->renderArea.extent.width,
+                 pRenderingInfo->renderArea.extent.height,
+                 pRenderingInfo->renderArea.offset.x,
+                 pRenderingInfo->renderArea.offset.y,
+                 (unsigned)dyn_ms2ss_enable,
+                 dyn_ms2ss_info
+                    ? (unsigned)dyn_ms2ss_info->rasterizationSamples
+                    : 0u);
+
+         for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
+            const VkRenderingAttachmentInfo *a =
+               &pRenderingInfo->pColorAttachments[i];
+
+            if (a->imageView == VK_NULL_HANDLE) {
+               fprintf(stderr, "[PANVK-DYN]   color[%u] imageView=NULL\n", i);
+               continue;
+            }
+
+            VK_FROM_HANDLE(panvk_image_view, dyn_iview, a->imageView);
+            VK_FROM_HANDLE(panvk_image_view, dyn_rview, a->resolveImageView);
+            const struct panvk_image *dyn_img = container_of(
+               dyn_iview->vk.image, struct panvk_image, vk);
+
+            fprintf(stderr,
+                    "[PANVK-DYN]   color[%u] iview_samples=%u iview_fmt=0x%x "
+                    "img_samples=%u img_fmt=0x%x layout=%u resolveMode=0x%x "
+                    "resolve_iview=%u loadOp=%u storeOp=%u clear=0x%x\n",
+                    i, dyn_iview->pview.nr_samples,
+                    (unsigned)dyn_iview->vk.format,
+                    (unsigned)dyn_img->vk.samples,
+                    (unsigned)dyn_img->vk.format, (unsigned)a->imageLayout,
+                    (unsigned)a->resolveMode, (unsigned)(dyn_rview != NULL),
+                    (unsigned)a->loadOp, (unsigned)a->storeOp,
+                    a->clearValue.color.uint32[0]);
+         }
+
+         fprintf(stderr,
+                 "[PANVK-DYN]   fb.nr_samples=%u rt_count=%u sample_count=%u "
+                 "layer_count=%u bound_attachments=0x%x legacy_rp=%u\n",
+                 dyn_render->fb.nr_samples,
+                 (unsigned)dyn_render->fb.layout.rt_count,
+                 (unsigned)dyn_render->fb.layout.sample_count,
+                 dyn_render->layer_count,
+                 (unsigned)dyn_render->bound_attachments,
+                 (unsigned)(cmdbuf->vk.render_pass != NULL));
+
+         for (uint32_t i = 0; i < PAN_MAX_RTS; i++) {
+            if (!(dyn_render->bound_attachments &
+                  MESA_VK_RP_ATTACHMENT_COLOR_BIT(i)))
+               continue;
+
+            const struct panvk_image_view *dyn_biview =
+               dyn_render->color_attachments.iviews[i];
+            const struct panvk_image_view *dyn_piview =
+               dyn_render->color_attachments.preload_iviews[i];
+
+            if (dyn_biview == NULL)
+               continue;
+
+            fprintf(stderr,
+                    "[PANVK-DYN]   bound[%u] iview_samples=%u preload_iview=%u "
+                    "preload_samples=%u image_samples=%u fmt=0x%x\n",
+                    i, dyn_biview->pview.nr_samples,
+                    (unsigned)(dyn_piview != NULL),
+                    dyn_piview ? dyn_piview->pview.nr_samples : 0u,
+                    (unsigned)dyn_render->color_attachments.samples[i],
+                    (unsigned)dyn_render->color_attachments.fmts[i]);
+         }
+
+         fprintf(stderr, "[PANVK-DYN] end\n");
+         fflush(stderr);
+      }
+   }
 
    /* Renderpass lowering can fold an initial layout transition into
     * CmdBeginRendering() and report the old layout through
